@@ -1,0 +1,95 @@
+
+name: Inspect CDDA Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download CDDA release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download Personal \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "com.cleverraven.cataclysmdda.experimental.zip"
+
+      - name: Verify archive
+        run: |
+          echo "227605d222bda7fb48bcb113f3ddc734b355fc585bbeb839aeef67f17a1150a2  com.cleverraven.cataclysmdda.experimental.zip" | sha256sum -c -
+
+      - name: Extract archive
+        run: |
+          mkdir extracted
+          unzip -q com.cleverraven.cataclysmdda.experimental.zip -d extracted
+
+      - name: Collect release JSON and mod files
+        run: |
+          mkdir -p inspection/release-core-json inspection/release-mods inspection/release-wound-files
+
+          find extracted -type f -path '*/data/json/*' -name '*.json' -size -5M \
+            -exec cp --parents {} inspection/release-core-json/ \;
+
+          find extracted -type f \( \
+            -ipath '*mindovermatter*' -o \
+            -ipath '*secronom*' \
+          \) -size -5M -exec cp --parents {} inspection/release-mods/ \;
+
+          find extracted -type f \( \
+            -iname '*wound*' -o \
+            -iname '*bodypart*' \
+          \) -size -5M -exec cp --parents {} inspection/release-wound-files/ \;
+
+      - name: Retrieve matching CDDA source
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/CleverRaven/Cataclysm-DDA.git cdda-source
+          cd cdda-source
+          git sparse-checkout init --cone
+          git sparse-checkout set data/json src
+          git checkout --detach c23c7de2ad704234cb6b230686e46135b349bdce
+          cd ..
+
+          mkdir -p inspection/upstream-core-json inspection/upstream-source
+          cp -a cdda-source/data/json inspection/upstream-core-json/
+          cp -a cdda-source/src inspection/upstream-source/
+
+          printf '%s\n' \
+            'CDDA repository: https://github.com/CleverRaven/Cataclysm-DDA' \
+            'Source commit: c23c7de2ad704234cb6b230686e46135b349bdce' \
+            'Source commit date: 2026-10-30' \
+            > inspection/SOURCE_VERSION.txt
+
+      - name: Create collection manifest
+        run: |
+          {
+            echo "CDDA release archive SHA-256: 227605d222bda7fb48bcb113f3ddc734b355fc585bbeb839aeef67f17a1150a2"
+            echo "CDDA source commit: c23c7de2ad704234cb6b230686e46135b349bdce"
+            echo
+            echo "File counts:"
+            for dir in inspection/*; do
+              if [ -d "$dir" ]; then
+                printf '%s: ' "$dir"
+                find "$dir" -type f | wc -l
+              fi
+            done
+          } > inspection/INSPECTION_MANIFEST.txt
+
+      - name: Publish inspection files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd inspection
+          git init
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -m "Expand CDDA inspection files: core JSON and source"
+          git branch -M release-inspection
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin release-inspection
