@@ -1,0 +1,54 @@
+
+name: Inspect CDDA Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download CDDA release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download Personal \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "com.cleverraven.cataclysmdda.experimental.zip"
+
+      - name: Verify archive
+        run: |
+          echo "227605d222bda7fb48bcb113f3ddc734b355fc585bbeb839aeef67f17a1150a2  com.cleverraven.cataclysmdda.experimental.zip" | sha256sum -c -
+
+      - name: Extract archive
+        run: |
+          mkdir extracted
+          unzip -q com.cleverraven.cataclysmdda.experimental.zip -d extracted
+
+      - name: Collect relevant files
+        run: |
+          mkdir -p inspection
+          find extracted -type f \( \
+            -iname '*wound*' -o \
+            -iname '*bodypart*' -o \
+            -ipath '*mindovermatter*' -o \
+            -ipath '*secronom*' \
+          \) -size -5M -exec cp --parents {} inspection/ \;
+
+      - name: Publish inspection files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd inspection
+          git init
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -m "Extract CDDA inspection files"
+          git branch -M release-inspection
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin release-inspection
