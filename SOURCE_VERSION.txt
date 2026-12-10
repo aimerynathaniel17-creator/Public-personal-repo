@@ -1,0 +1,3 @@
+CDDA repository: https://github.com/CleverRaven/Cataclysm-DDA
+Source commit: c23c7de2ad704234cb6b230686e46135b349bdce
+Source commit date: 2026-10-30

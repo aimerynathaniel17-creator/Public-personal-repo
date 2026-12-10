@@ -1,0 +1,10 @@
+CDDA release archive SHA-256: 227605d222bda7fb48bcb113f3ddc734b355fc585bbeb839aeef67f17a1150a2
+CDDA source commit: c23c7de2ad704234cb6b230686e46135b349bdce
+
+File counts:
+inspection/armor-all-investigation: 5
+inspection/release-core-json: 3334
+inspection/release-mods: 1272
+inspection/release-wound-files: 35
+inspection/upstream-core-json: 3340
+inspection/upstream-source: 1236

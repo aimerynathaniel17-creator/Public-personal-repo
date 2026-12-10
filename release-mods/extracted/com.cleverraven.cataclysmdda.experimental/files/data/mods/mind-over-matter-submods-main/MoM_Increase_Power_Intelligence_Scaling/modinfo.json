@@ -1,0 +1,300 @@
+
+[
+  {
+    "type": "MOD_INFO",
+    "id": "mom_increase_power_intelligence_scaling",
+    "name": "Mind Over Matter: High Power Intelligence Scaling",
+    "authors": [
+      "Standing-Storm"
+    ],
+    "description": "Removes Intelligence scaling caps and replaces them with safer high-power scaling that grows strongly at high INT without immediate overflow risks.",
+    "category": "rebalance",
+    "dependencies": [
+      "dda",
+      "mindovermatter"
+    ]
+  },
+  {
+    "type": "jmath_function",
+    "id": "int_to_level",
+    "num_args": 1,
+    "return": "((u_val('intelligence') * 1.5) + ((u_val('intelligence') * u_val('intelligence')) / 50)) * (_0)"
+  },
+  {
+    "type": "jmath_function",
+    "id": "scaling_factor",
+    "num_args": 1,
+    "return": "((_0 + 10) / 20) + ((_0 * _0) / 200)"
+  },
+  {
+    "type": "effect_type",
+    "id": "effect_biokin_armor_skin",
+    "name": [
+      "Hardened Skin"
+    ],
+    "desc": [
+      "Your skin is more resilient thanks to psionic energy."
+    ],
+    "apply_message": "",
+    "remove_message": "The slight itching and waxiness in your skin fades away.",
+    "rating": "good",
+    "max_duration": "7 days",
+    "max_intensity": 62,
+    "blocks_effects": [
+      "bleed",
+      "hypovolemia",
+      "dermatik"
+    ],
+    "enchantments": [
+      {
+        "incoming_damage_mod": [
+          {
+            "type": "bash",
+            "add": {
+              "math": [
+                "(-6 * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          },
+          {
+            "type": "stab",
+            "add": {
+              "math": [
+                "(-3 * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          },
+          {
+            "type": "cut",
+            "add": {
+              "math": [
+                "(-4 * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          },
+          {
+            "type": "bullet",
+            "add": {
+              "math": [
+                "(-4 * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          }
+        ],
+        "values": [
+          {
+            "value": "PAIN",
+            "multiply": {
+              "math": [
+                "(u_spell_level('biokin_armor_skin') * -0.02 * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          }
+        ]
+      }
+    ],
+    "flags": [
+      "TOUGH_FEET"
+    ]
+  },
+  {
+    "type": "effect_type",
+    "id": "effect_telekinetic_armor",
+    "name": [
+      "Inertial Barrier"
+    ],
+    "desc": [
+      "A barrier of telekinetic force is protecting you."
+    ],
+    "//": "The logic is that this works the reverse of the way mundane physics does--the wider the area of the force applied against it, the weaker it is.",
+    "apply_message": "",
+    "remove_message": "The barrier of force around you falls apart.",
+    "rating": "good",
+    "max_duration": "7 days",
+    "max_intensity": 112,
+    "flags": [
+      "TELEKIN_SHIELD"
+    ],
+    "enchantments": [
+      {
+        "condition": {
+          "not": {
+            "u_has_effect": "effect_telekinetic_combined_armor"
+          }
+        },
+        "incoming_damage_mod": [
+          {
+            "type": "bash",
+            "add": {
+              "math": [
+                "(-2 + (u_spell_level('telekinetic_shield') * -0.5) * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          },
+          {
+            "type": "stab",
+            "add": {
+              "math": [
+                "(-5 + (u_spell_level('telekinetic_shield') * -1.5) * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          },
+          {
+            "type": "cut",
+            "add": {
+              "math": [
+                "(-3 + (u_spell_level('telekinetic_shield') * -1) * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          },
+          {
+            "type": "bullet",
+            "add": {
+              "math": [
+                "(-12 + (u_spell_level('telekinetic_shield') * -2.5) * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "type": "effect_type",
+    "id": "effect_telekinetic_momentum",
+    "name": [
+      "Altered Momentum"
+    ],
+    "desc": [
+      "Your powers are affecting movement around you; dangerous objects are slowed and your own speed is increased."
+    ],
+    "apply_message": "",
+    "remove_message": "Nearby movement returns to normal.",
+    "rating": "good",
+    "max_duration": "7 days",
+    "max_intensity": 41,
+    "enchantments": [
+      {
+        "condition": {
+          "not": {
+            "u_has_effect": "effect_telekinetic_combined_armor"
+          }
+        },
+        "incoming_damage_mod": [
+          {
+            "type": "bash",
+            "multiply": {
+              "math": [
+                "(u_spell_level('telekinetic_momentum') * -0.01 * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          },
+          {
+            "type": "stab",
+            "multiply": {
+              "math": [
+                "(u_spell_level('telekinetic_momentum') * -0.005 * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          },
+          {
+            "type": "cut",
+            "multiply": {
+              "math": [
+                "(u_spell_level('telekinetic_momentum') * -0.005 * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          },
+          {
+            "type": "bullet",
+            "multiply": {
+              "math": [
+                "(u_spell_level('telekinetic_momentum') * -0.02 * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "values": [
+          {
+            "value": "ATTACK_SPEED",
+            "multiply": {
+              "math": [
+                "(u_spell_level('telekinetic_momentum') * -0.01 * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "condition": {
+          "and": [
+            {
+              "not": {
+                "u_has_effect": "effect_clair_astral_projection"
+              }
+            },
+            {
+              "not": {
+                "u_has_effect": "effect_biokin_perfected_motion"
+              }
+            }
+          ]
+        },
+        "values": [
+          {
+            "value": "MOVE_COST",
+            "multiply": {
+              "math": [
+                "max(((u_spell_level('telekinetic_momentum') * -0.005 * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling), -0.15)"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "condition": {
+          "u_has_effect": "effect_telekinetic_armor"
+        },
+        "ench_effects": [
+          {
+            "effect": "effect_telekinetic_combined_armor",
+            "intensity": 1
+          }
+        ]
+      }
+    ],
+    "flags": [
+      "MUSCLE_VEH_BOOST"
+    ]
+  },
+  {
+    "type": "effect_type",
+    "id": "effect_telekinetic_combined_armor",
+    "name": [
+      "Reinforced Inertial Barrier"
+    ],
+    "desc": [
+      "Telekinetic momentum reinforces your inertial barrier."
+    ],
+    "apply_message": "",
+    "remove_message": "",
+    "rating": "good",
+    "max_duration": "7 days",
+    "enchantments": [
+      {
+        "values": [
+          {
+            "value": "ARMOR_ALL",
+            "add": {
+              "math": [
+                "(-12 * scaling_factor(u_val('intelligence'))) * u_nether_attunement_power_scaling"
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+]
