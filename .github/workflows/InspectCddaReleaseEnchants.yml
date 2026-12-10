@@ -37,6 +37,7 @@ jobs:
 
           find extracted -type f \( \
             -ipath '*mindovermatter*' -o \
+            -ipath '*mind-over-matter*' -o \
             -ipath '*secronom*' \
           \) -size -5M -exec cp --parents {} inspection/release-mods/ \;
 
@@ -125,5 +126,7 @@ jobs:
           git add .
           git commit -m "Expand CDDA inspection files: core JSON, source and ARMOR_ALL"
           git branch -M release-inspection
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin release-inspection
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push --force origin release-inspection
