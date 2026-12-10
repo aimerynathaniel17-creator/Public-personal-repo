@@ -1,3 +1,4 @@
+
 name: Inspect CDDA Release with enchants
 
 on:
@@ -126,7 +127,5 @@ jobs:
           git add .
           git commit -m "Expand CDDA inspection files: core JSON, source and ARMOR_ALL"
           git branch -M release-inspection
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push --force origin release-inspection
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push --force origin release-inspection
