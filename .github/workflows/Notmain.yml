@@ -1,0 +1,76 @@
+
+name: Inspect Law Book PDF
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-pdf:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install PDF tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils tesseract-ocr
+
+      - name: Download PDF from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download Tagcannotbeblank \
+            --repo "${{ github.repository }}" \
+            --pattern "*.pdf" \
+            --dir ./book
+
+      - name: Verify PDF checksum
+        run: |
+          cd book
+
+          echo "181f82fc355eb64964871bb2264f786420d5291a57d1a3cb5f4de719539ad75  toaz.info-soft-copy-of-law-on-obligations-and-contracts-by-de-leon-2021-pr_47752b94f052c95e460b2f532b5d0ac9.pdf" \
+            | sha256sum -c -
+
+      - name: Extract PDF information
+        run: |
+          mkdir -p inspection
+
+          pdfinfo book/*.pdf \
+            > inspection/pdf-info.txt
+
+          pdftotext -layout book/*.pdf \
+            inspection/book-text.txt
+
+      - name: Check extracted pages
+        run: |
+          pdfinfo book/*.pdf | grep Pages
+
+          wc -w inspection/book-text.txt
+
+          wc -l inspection/book-text.txt
+
+      - name: OCR scanned pages
+        run: |
+          mkdir -p inspection/ocr
+
+          pdftoppm -jpeg -r 200 book/*.pdf \
+            inspection/ocr/page
+
+          for file in inspection/ocr/*.jpg; do
+            tesseract "$file" "${file%.jpg}" 2>/dev/null
+          done
+
+          cat inspection/ocr/*.txt \
+            > inspection/ocr-text.txt
+
+      - name: Upload inspection results
+        uses: actions/upload-artifact@v4
+        with:
+          name: law-book-inspection
+          path: |
+            inspection/pdf-info.txt
+            inspection/book-text.txt
+            inspection/ocr-text.txt
+          retention-days: 7
