@@ -1,0 +1,123 @@
+name: Inspect Law Book PDF
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-pdf:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install PDF tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils tesseract-ocr
+
+      - name: Download PDF from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download Tagcannotbeblank \
+            --repo "${{ github.repository }}" \
+            --pattern "*.pdf" \
+            --dir ./book
+
+          PDF_FILE=$(find book -maxdepth 1 -type f -name "*.pdf" -print -quit)
+
+          if [ -z "$PDF_FILE" ]; then
+            echo "ERROR: PDF was not downloaded."
+            exit 1
+          fi
+
+          echo "PDF_FILE=$PDF_FILE" >> "$GITHUB_ENV"
+
+          ls -lh "$PDF_FILE"
+
+      - name: Verify PDF checksum
+        run: |
+          echo "181f82fcf355eb64964871bb2264f786420d5291a57d1a3cb5f4de719539ad75  $PDF_FILE" \
+            | sha256sum -c -
+
+      - name: Extract PDF information
+        run: |
+          mkdir -p inspection
+
+          pdfinfo "$PDF_FILE" \
+            > inspection/pdf-info.txt
+
+          pdftotext -layout "$PDF_FILE" \
+            inspection/book-text.txt
+
+          echo "PDF information:"
+          cat inspection/pdf-info.txt
+
+      - name: Check extracted pages
+        run: |
+          echo "Page count:"
+          pdfinfo "$PDF_FILE" | grep Pages
+
+          echo "Extracted word count:"
+          wc -w inspection/book-text.txt
+
+          echo "Extracted line count:"
+          wc -l inspection/book-text.txt
+
+          echo "Extracted text preview:"
+          head -n 60 inspection/book-text.txt
+
+      - name: OCR scanned pages (optimized)
+        run: |
+          mkdir -p inspection/pages
+
+          PAGE_COUNT=$(pdfinfo "$PDF_FILE" | awk '/^Pages:/ {print $2}')
+
+          echo "Total pages: $PAGE_COUNT"
+
+          cat > /tmp/process-page.sh <<'EOF'
+          PAGE="$1"
+          OUTPUT=$(printf "inspection/pages/page-%04d.txt" "$PAGE")
+
+          TEXT=$(pdftotext -f "$PAGE" -l "$PAGE" -layout "$PDF_FILE" -)
+
+          WORDS=$(printf '%s' "$TEXT" | wc -w)
+
+          if [ "$WORDS" -ge 20 ]; then
+            printf '%s\n' "$TEXT" > "$OUTPUT"
+            echo "Page $PAGE: Native text extracted"
+          else
+            PREFIX=$(printf "inspection/pages/page-%04d" "$PAGE")
+
+            pdftoppm -f "$PAGE" -l "$PAGE" \
+              -singlefile -jpeg -r 150 \
+              "$PDF_FILE" "$PREFIX"
+
+            tesseract "$PREFIX.jpg" "$PREFIX" 2>/dev/null
+
+            rm -f "$PREFIX.jpg"
+            echo "Page $PAGE: OCR completed"
+          fi
+          EOF
+
+          export PDF_FILE
+
+          seq 1 "$PAGE_COUNT" | \
+            xargs -P 4 -I {} bash /tmp/process-page.sh {}
+
+          cat inspection/pages/page-*.txt \
+            > inspection/ocr-text.txt
+
+          echo "Final extracted word count:"
+          wc -w inspection/ocr-text.txt
+
+      - name: Upload inspection results
+        uses: actions/upload-artifact@v4
+        with:
+          name: law-book-inspection
+          path: |
+            inspection/pdf-info.txt
+            inspection/book-text.txt
+            inspection/ocr-text.txt
+          retention-days: 7
