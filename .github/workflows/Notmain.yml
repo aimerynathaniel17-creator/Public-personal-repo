@@ -1,4 +1,3 @@
-
 name: Inspect Law Book PDF
 
 on:
@@ -26,37 +25,59 @@ jobs:
             --pattern "*.pdf" \
             --dir ./book
 
+          PDF_FILE=$(find book -maxdepth 1 -type f -name "*.pdf" -print -quit)
+
+          if [ -z "$PDF_FILE" ]; then
+            echo "ERROR: PDF was not downloaded."
+            exit 1
+          fi
+
+          echo "PDF_FILE=$PDF_FILE" >> "$GITHUB_ENV"
+
+          ls -lh "$PDF_FILE"
+
       - name: Verify PDF checksum
         run: |
-          cd book
-
-          echo "181f82fc355eb64964871bb2264f786420d5291a57d1a3cb5f4de719539ad75  toaz.info-soft-copy-of-law-on-obligations-and-contracts-by-de-leon-2021-pr_47752b94f052c95e460b2f532b5d0ac9.pdf" \
+          echo "181f82fcf355eb64964871bb2264f786420d5291a57d1a3cb5f4de719539ad75  $PDF_FILE" \
             | sha256sum -c -
 
       - name: Extract PDF information
         run: |
           mkdir -p inspection
 
-          pdfinfo book/*.pdf \
+          pdfinfo "$PDF_FILE" \
             > inspection/pdf-info.txt
 
-          pdftotext -layout book/*.pdf \
+          pdftotext -layout "$PDF_FILE" \
             inspection/book-text.txt
+
+          echo "PDF information:"
+          cat inspection/pdf-info.txt
 
       - name: Check extracted pages
         run: |
-          pdfinfo book/*.pdf | grep Pages
+          echo "Page count:"
+          pdfinfo "$PDF_FILE" | grep Pages
 
+          echo "Extracted word count:"
           wc -w inspection/book-text.txt
 
+          echo "Extracted line count:"
           wc -l inspection/book-text.txt
+
+          echo "Extracted text preview:"
+          head -n 60 inspection/book-text.txt
 
       - name: OCR scanned pages
         run: |
           mkdir -p inspection/ocr
 
-          pdftoppm -jpeg -r 200 book/*.pdf \
+          echo "Converting PDF pages into images..."
+
+          pdftoppm -jpeg -r 200 "$PDF_FILE" \
             inspection/ocr/page
+
+          echo "Running OCR..."
 
           for file in inspection/ocr/*.jpg; do
             tesseract "$file" "${file%.jpg}" 2>/dev/null
@@ -64,6 +85,9 @@ jobs:
 
           cat inspection/ocr/*.txt \
             > inspection/ocr-text.txt
+
+          echo "OCR word count:"
+          wc -w inspection/ocr-text.txt
 
       - name: Upload inspection results
         uses: actions/upload-artifact@v4
