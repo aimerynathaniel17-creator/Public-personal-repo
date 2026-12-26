@@ -1,0 +1,515 @@
+name: Wound Integrity Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  wound-integrity-audit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download CDDA release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download Personal \
+            --repo "${{ github.repository }}" \
+            --pattern "com.cleverraven.cataclysmdda.experimental.zip" \
+            --dir release
+
+      - name: Verify release archive
+        run: |
+          echo "227605d222bda7fb48bcb113f3ddc734b355fc585bbeb839aeef67f17a1150a2  release/com.cleverraven.cataclysmdda.experimental.zip" \
+            | sha256sum --check
+
+      - name: Extract CDDA release
+        run: |
+          mkdir -p extracted
+
+          unzip -q \
+            release/com.cleverraven.cataclysmdda.experimental.zip \
+            -d extracted
+
+      - name: Checkout matching upstream source
+        run: |
+          git clone \
+            --filter=blob:none \
+            --no-checkout \
+            https://github.com/CleverRaven/Cataclysm-DDA.git \
+            upstream
+
+          cd upstream
+
+          git checkout c23c7de2ad704234cb6b230686e46135b349bdce
+
+      - name: Run wound integrity audit
+        run: |
+          python3 <<'PY'
+          import json
+          import os
+          import re
+          from collections import defaultdict
+          from pathlib import Path
+
+          ROOT = Path("extracted")
+          SOURCE = Path("upstream/src")
+
+          REPORT = Path("WOUND_INTEGRITY_REPORT.md")
+          TSV = Path("wound_definitions.tsv")
+
+          wounds = []
+          parse_errors = []
+          json_files = []
+
+          excluded_dirs = {
+              "cache",
+              ".git",
+              "build",
+              "node_modules"
+          }
+
+          def should_skip(path):
+              return any(
+                  part in excluded_dirs
+                  for part in path.parts
+              )
+
+          def walk_json(value, path, results):
+              if isinstance(value, dict):
+                  if value.get("type") == "wound":
+                      results.append({
+                          "id": value.get("id"),
+                          "path": str(path),
+                          "data": value
+                      })
+
+                  for child in value.values():
+                      walk_json(child, path, results)
+
+              elif isinstance(value, list):
+                  for child in value:
+                      walk_json(child, path, results)
+
+          for path in ROOT.rglob("*.json"):
+              if should_skip(path.relative_to(ROOT)):
+                  continue
+
+              json_files.append(path)
+
+              try:
+                  with path.open(
+                      "r",
+                      encoding="utf-8"
+                  ) as file:
+                      data = json.load(file)
+
+                  walk_json(data, path, wounds)
+
+              except Exception as error:
+                  parse_errors.append(
+                      (str(path), str(error))
+                  )
+
+          by_id = defaultdict(list)
+
+          for wound in wounds:
+              if wound["id"]:
+                  by_id[wound["id"]].append(wound)
+
+          duplicate_ids = {
+              wound_id: entries
+              for wound_id, entries in by_id.items()
+              if len(entries) > 1
+          }
+
+          invalid_ranges = []
+          missing_references = []
+          copy_from_cycles = []
+
+          def valid_range(value):
+              if isinstance(value, (int, float)):
+                  return True
+
+              if isinstance(value, list):
+                  return (
+                      len(value) == 2
+                      and all(
+                          isinstance(item, (int, float))
+                          for item in value
+                      )
+                      and value[0] <= value[1]
+                  )
+
+              if isinstance(value, dict):
+                  return True
+
+              return False
+
+          for wound in wounds:
+              data = wound["data"]
+              wound_id = wound["id"]
+              path = wound["path"]
+
+              for field in (
+                  "pain",
+                  "healing_time",
+                  "damage_required"
+              ):
+                  if field not in data:
+                      continue
+
+                  if not valid_range(data[field]):
+                      invalid_ranges.append(
+                          (
+                              wound_id,
+                              path,
+                              field,
+                              data[field]
+                          )
+                      )
+
+              copy_from = data.get("copy-from")
+
+              if copy_from:
+                  if copy_from not in by_id:
+                      missing_references.append(
+                          (
+                              wound_id,
+                              path,
+                              "copy-from",
+                              copy_from
+                          )
+                      )
+
+              progression = data.get(
+                  "wound_progression",
+                  []
+              )
+
+              if isinstance(progression, list):
+                  for entry in progression:
+                      if not isinstance(entry, dict):
+                          continue
+
+                      target = entry.get("id")
+
+                      if target and target not in by_id:
+                          missing_references.append(
+                              (
+                                  wound_id,
+                                  path,
+                                  "wound_progression",
+                                  target
+                              )
+                          )
+
+              progress_timer = data.get(
+                  "progress_timer"
+              )
+
+              if isinstance(progress_timer, dict):
+                  target = progress_timer.get("id")
+
+                  if target and target not in by_id:
+                      missing_references.append(
+                          (
+                              wound_id,
+                              path,
+                              "progress_timer",
+                              target
+                          )
+                      )
+
+          # Detect copy-from inheritance cycles.
+          graph = {}
+
+          for wound in wounds:
+              wound_id = wound["id"]
+
+              if not wound_id:
+                  continue
+
+              parent = wound["data"].get("copy-from")
+
+              if parent:
+                  graph[wound_id] = parent
+
+          visited = set()
+
+          for start in graph:
+              current = start
+              chain = []
+              positions = {}
+
+              while current in graph:
+                  if current in positions:
+                      cycle = chain[positions[current]:]
+                      cycle.append(current)
+
+                      copy_from_cycles.append(
+                          " -> ".join(cycle)
+                      )
+
+                      break
+
+                  if current in visited:
+                      break
+
+                  positions[current] = len(chain)
+                  chain.append(current)
+                  current = graph[current]
+
+              visited.update(chain)
+
+          # Extract relevant upstream source functions.
+          source_targets = {
+              "wound.cpp": [
+                  "wound::get_pain",
+                  "wound::healing_percentage"
+              ],
+              "bodypart.cpp": [
+                  "bodypart::add_or_worsen_wound"
+              ],
+              "character.cpp": [
+                  "Character::apply_wound",
+                  "Character::apply_random_wound"
+              ]
+          }
+
+          source_results = []
+
+          for filename, function_names in source_targets.items():
+              path = SOURCE / filename
+
+              if not path.exists():
+                  continue
+
+              content = path.read_text(
+                  encoding="utf-8",
+                  errors="replace"
+              )
+
+              for function_name in function_names:
+                  match = re.search(
+                      re.escape(function_name),
+                      content
+                  )
+
+                  if not match:
+                      source_results.append(
+                          (
+                              function_name,
+                              "Not found in expected source file."
+                          )
+                      )
+                      continue
+
+                  start = max(
+                      0,
+                      match.start() - 500
+                  )
+
+                  end = min(
+                      len(content),
+                      match.start() + 1800
+                  )
+
+                  source_results.append(
+                      (
+                          function_name,
+                          content[start:end]
+                      )
+                  )
+
+          # Generate Markdown report.
+          lines = [
+              "# Wound Integrity Audit",
+              "",
+              "## Audit summary",
+              "",
+              f"- JSON files scanned: {len(json_files)}",
+              f"- JSON parsing errors: {len(parse_errors)}",
+              f"- Wound definitions found: {len(wounds)}",
+              f"- Unique wound IDs: {len(by_id)}",
+              f"- Duplicate wound IDs: {len(duplicate_ids)}",
+              f"- Invalid field ranges: {len(invalid_ranges)}",
+              f"- Missing references: {len(missing_references)}",
+              f"- Copy-from cycles: {len(copy_from_cycles)}",
+              "",
+              "## JSON parsing errors",
+              ""
+          ]
+
+          if parse_errors:
+              for path, error in parse_errors:
+                  lines.append(f"- `{path}`: {error}")
+          else:
+              lines.append("No JSON parsing errors found.")
+
+          lines += [
+              "",
+              "## Duplicate wound IDs",
+              "",
+              "Duplicates are review findings, not automatic errors. "
+              "Some mods intentionally override existing definitions.",
+              ""
+          ]
+
+          if duplicate_ids:
+              for wound_id, entries in sorted(
+                  duplicate_ids.items()
+              ):
+                  lines.append(f"### `{wound_id}`")
+
+                  for entry in entries:
+                      lines.append(
+                          f"- `{entry['path']}`"
+                      )
+          else:
+              lines.append("No duplicate wound IDs found.")
+
+          lines += [
+              "",
+              "## Invalid field ranges",
+              ""
+          ]
+
+          if invalid_ranges:
+              for wound_id, path, field, value in invalid_ranges:
+                  lines.append(
+                      f"- `{wound_id}` in `{path}`: "
+                      f"`{field}` = `{value}`"
+                  )
+          else:
+              lines.append("No invalid ranges detected.")
+
+          lines += [
+              "",
+              "## Missing references",
+              ""
+          ]
+
+          if missing_references:
+              for wound_id, path, field, target in missing_references:
+                  lines.append(
+                      f"- `{wound_id}` in `{path}`: "
+                      f"`{field}` references `{target}`"
+                  )
+          else:
+              lines.append("No missing references detected.")
+
+          lines += [
+              "",
+              "## Copy-from inheritance cycles",
+              ""
+          ]
+
+          if copy_from_cycles:
+              for cycle in copy_from_cycles:
+                  lines.append(f"- `{cycle}`")
+          else:
+              lines.append("No inheritance cycles detected.")
+
+          lines += [
+              "",
+              "## Upstream source inspection",
+              "",
+              "Commit: "
+              "`c23c7de2ad704234cb6b230686e46135b349bdce`",
+              ""
+          ]
+
+          for function_name, content in source_results:
+              lines += [
+                  f"### `{function_name}`",
+                  "",
+                  "```cpp",
+                  content,
+                  "```",
+                  ""
+              ]
+
+          lines += [
+              "",
+              "## Important limitations",
+              "",
+              "- Duplicate IDs may be intentional overrides.",
+              "- Reference checks are limited to the fields "
+              "explicitly inspected by this audit.",
+              "- This audit does not prove that a wound instance "
+              "is valid at runtime.",
+              "- A clean report does not establish the root cause "
+              "of the `wound::get_pain()` crash.",
+              "- Runtime testing is still required."
+          ]
+
+          REPORT.write_text(
+              "\n".join(lines),
+              encoding="utf-8"
+          )
+
+          # Generate TSV wound inventory.
+          with TSV.open(
+              "w",
+              encoding="utf-8"
+          ) as file:
+              file.write(
+                  "id\tpath\tcopy-from\tpain\t"
+                  "healing_time\tdamage_required\n"
+              )
+
+              for wound in wounds:
+                  data = wound["data"]
+
+                  values = [
+                      wound["id"] or "",
+                      wound["path"],
+                      data.get("copy-from", ""),
+                      data.get("pain", ""),
+                      data.get("healing_time", ""),
+                      data.get("damage_required", "")
+                  ]
+
+                  file.write(
+                      "\t".join(
+                          str(value).replace("\t", " ")
+                          for value in values
+                      ) + "\n"
+                  )
+
+          print(REPORT.read_text(encoding="utf-8"))
+          print(f"\nWound inventory saved to {TSV}")
+          PY
+
+      - name: Preserve audit results
+        run: |
+          mkdir -p audit-output
+
+          cp WOUND_INTEGRITY_REPORT.md audit-output/
+          cp wound_definitions.tsv audit-output/
+
+      - name: Publish audit report
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout --orphan wound-integrity-audit
+
+          git rm -rf . || true
+
+          cp audit-output/* .
+
+          git add WOUND_INTEGRITY_REPORT.md
+          git add wound_definitions.tsv
+
+          git commit -m "Add CDDA wound integrity audit report"
+
+          git push --force \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            HEAD:wound-integrity-audit
