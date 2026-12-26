@@ -1,4 +1,3 @@
-
 name: Wound Integrity Audit
 
 on:
@@ -103,6 +102,7 @@ jobs:
           multi_object_files = []
 
           parsed_value_count = 0
+          trailing_commas_removed = 0
 
           # --------------------------------------------------
           # 1. Basic file and JSON helpers.
@@ -118,8 +118,8 @@ jobs:
               """
               Remove // and /* */ comments outside strings.
 
-              This is a convenience parser, not a complete
-              implementation of CDDA's JSON loader.
+              Preserve newlines so error locations remain
+              useful during troubleshooting.
               """
 
               result = []
@@ -158,7 +158,7 @@ jobs:
                       index += 1
                       continue
 
-                  # Single-line comment.
+                  # Remove single-line comments.
                   if char == "/" and next_char == "/":
                       index += 2
 
@@ -170,12 +170,12 @@ jobs:
 
                       continue
 
-                  # Multi-line comment.
+                  # Remove block comments.
                   if char == "/" and next_char == "*":
                       index += 2
                       closed = False
 
-                      while index + 1 < len(source):
+                      while index < len(source):
                           if source[index:index + 2] == "*/":
                               index += 2
                               closed = True
@@ -198,18 +198,82 @@ jobs:
 
               return "".join(result)
 
+          def remove_trailing_commas(source):
+              """
+              Remove commas immediately before closing JSON
+              objects or arrays, without modifying strings.
+
+              Examples:
+
+                  {"id": "example",}
+                  ["one", "two",]
+
+              Both become valid standard JSON.
+              """
+
+              result = []
+
+              index = 0
+              removed = 0
+
+              in_string = False
+              escaped = False
+
+              while index < len(source):
+                  char = source[index]
+
+                  if in_string:
+                      result.append(char)
+
+                      if escaped:
+                          escaped = False
+
+                      elif char == "\\":
+                          escaped = True
+
+                      elif char == '"':
+                          in_string = False
+
+                      index += 1
+                      continue
+
+                  if char == '"':
+                      in_string = True
+                      result.append(char)
+                      index += 1
+                      continue
+
+                  if char == ",":
+                      lookahead = index + 1
+
+                      while (
+                          lookahead < len(source)
+                          and source[lookahead].isspace()
+                      ):
+                          lookahead += 1
+
+                      if (
+                          lookahead < len(source)
+                          and source[lookahead] in "}]"
+                      ):
+                          removed += 1
+                          index += 1
+                          continue
+
+                  result.append(char)
+                  index += 1
+
+              return "".join(result), removed
+
           def parse_json_stream(path):
               """
-              Parse consecutive top-level JSON values.
+              Parse CDDA JSON files containing:
 
-              Supports:
-              - One normal JSON value.
-              - Multiple adjacent JSON values.
-              - Comma-separated top-level JSON values.
-              - Whitespace and comments between values.
-
-              Commas are treated as separators between
-              top-level values, not as part of the values.
+              - A single JSON value.
+              - Multiple adjacent top-level values.
+              - Comma-separated top-level values.
+              - Comments.
+              - Trailing commas.
               """
 
               source = path.read_text(
@@ -217,12 +281,18 @@ jobs:
               )
 
               if not source.strip():
-                  return [], True
+                  return [], True, 0
 
+              # Remove comments before parsing.
               source = strip_json_comments(source)
 
               if not source.strip():
-                  return [], True
+                  return [], True, 0
+
+              # Normalize trailing commas.
+              source, trailing_commas = (
+                  remove_trailing_commas(source)
+              )
 
               decoder = json.JSONDecoder()
 
@@ -230,6 +300,7 @@ jobs:
               index = 0
 
               while index < len(source):
+
                   # Skip whitespace.
                   while (
                       index < len(source)
@@ -240,7 +311,7 @@ jobs:
                   if index >= len(source):
                       break
 
-                  # Skip one top-level separator.
+                  # Skip separators between top-level values.
                   if source[index] == ",":
                       index += 1
 
@@ -270,16 +341,31 @@ jobs:
                       )
 
                   except json.JSONDecodeError as error:
+                      line = error.lineno
+                      column = error.colno
+
+                      start = max(0, error.pos - 80)
+                      finish = min(
+                          len(source),
+                          error.pos + 80
+                      )
+
+                      excerpt = (
+                          source[start:finish]
+                          .replace("\n", "\\n")
+                          .replace("\r", "\\r")
+                      )
+
                       raise ValueError(
-                          f"{error.msg} at line "
-                          f"{error.lineno}, column "
-                          f"{error.colno}"
+                          f"{error.msg} at line {line}, "
+                          f"column {column}; "
+                          f"near: {excerpt!r}"
                       ) from error
 
                   values.append(value)
                   index = end
 
-              return values, False
+              return values, False, trailing_commas
 
           def walk_json(value, path):
               """
@@ -314,7 +400,11 @@ jobs:
               json_files.append(path)
 
               try:
-                  values, is_empty = parse_json_stream(path)
+                  values, is_empty, removed_commas = (
+                      parse_json_stream(path)
+                  )
+
+                  trailing_commas_removed += removed_commas
 
                   if is_empty:
                       empty_files.append(str(path))
@@ -887,6 +977,7 @@ jobs:
               "",
               f"- JSON files scanned: {len(json_files)}",
               f"- Parsed JSON values: {parsed_value_count}",
+              f"- Trailing commas removed: {trailing_commas_removed}",
               f"- Multi-object JSON files: {len(multi_object_files)}",
               f"- Empty JSON files: {len(empty_files)}",
               f"- JSON parsing failures: {len(parse_errors)}",
@@ -1074,9 +1165,10 @@ jobs:
               "",
               "## Important limitations",
               "",
-              "- The JSON parser supports comma-separated "
-              "top-level values, but it is not a complete "
-              "implementation of CDDA's JSON loader.",
+              "- The JSON parser supports comments, trailing "
+              "commas, and multiple top-level values. It is "
+              "still not a complete implementation of "
+              "CDDA's JSON loader.",
               "- Empty files are reported separately from "
               "files that fail parsing.",
               "- Duplicate wound IDs may be intentional overrides.",
