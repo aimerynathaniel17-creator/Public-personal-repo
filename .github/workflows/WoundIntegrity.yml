@@ -72,10 +72,6 @@ jobs:
           REPORT = Path("WOUND_INTEGRITY_REPORT.md")
           TSV = Path("wound_definitions.tsv")
 
-          wounds = []
-          parse_errors = []
-          json_files = []
-
           excluded_dirs = {
               "cache",
               ".git",
@@ -83,11 +79,123 @@ jobs:
               "node_modules"
           }
 
+          wounds = []
+          parse_errors = []
+          json_files = []
+          multi_object_files = []
+          parsed_object_count = 0
+
           def should_skip(path):
               return any(
                   part in excluded_dirs
                   for part in path.parts
               )
+
+          def strip_json_comments(source):
+              """Remove comments outside JSON strings."""
+              result = []
+              index = 0
+              in_string = False
+              escaped = False
+
+              while index < len(source):
+                  char = source[index]
+                  next_char = (
+                      source[index + 1]
+                      if index + 1 < len(source)
+                      else ""
+                  )
+
+                  if in_string:
+                      result.append(char)
+
+                      if escaped:
+                          escaped = False
+                      elif char == "\\":
+                          escaped = True
+                      elif char == '"':
+                          in_string = False
+
+                      index += 1
+                      continue
+
+                  if char == '"':
+                      in_string = True
+                      result.append(char)
+                      index += 1
+                      continue
+
+                  if char == "/" and next_char == "/":
+                      index += 2
+
+                      while (
+                          index < len(source)
+                          and source[index] not in "\r\n"
+                      ):
+                          index += 1
+
+                      continue
+
+                  if char == "/" and next_char == "*":
+                      index += 2
+
+                      while index + 1 < len(source):
+                          if source[index:index + 2] == "*/":
+                              index += 2
+                              break
+
+                          if source[index] == "\n":
+                              result.append("\n")
+
+                          index += 1
+
+                      continue
+
+                  result.append(char)
+                  index += 1
+
+              return "".join(result)
+
+          def parse_json_stream(path):
+              """
+              Parse one or more consecutive JSON values.
+              """
+              source = path.read_text(
+                  encoding="utf-8-sig"
+              )
+
+              source = strip_json_comments(source)
+
+              decoder = json.JSONDecoder()
+              values = []
+              index = 0
+
+              while index < len(source):
+                  while (
+                      index < len(source)
+                      and source[index].isspace()
+                  ):
+                      index += 1
+
+                  if index >= len(source):
+                      break
+
+                  try:
+                      value, end = decoder.raw_decode(
+                          source,
+                          index
+                      )
+                  except json.JSONDecodeError as error:
+                      raise ValueError(
+                          f"{error.msg} at line "
+                          f"{error.lineno}, column "
+                          f"{error.colno}"
+                      ) from error
+
+                  values.append(value)
+                  index = end
+
+              return values
 
           def walk_json(value, path, results):
               if isinstance(value, dict):
@@ -105,8 +213,11 @@ jobs:
                   for child in value:
                       walk_json(child, path, results)
 
-          # Scan all JSON files in the extracted release.
-          for path in ROOT.rglob("*.json"):
+          # --------------------------------------------------
+          # 1. Scan JSON files.
+          # --------------------------------------------------
+
+          for path in sorted(ROOT.rglob("*.json")):
               relative_path = path.relative_to(ROOT)
 
               if should_skip(relative_path):
@@ -115,25 +226,34 @@ jobs:
               json_files.append(path)
 
               try:
-                  with path.open(
-                      "r",
-                      encoding="utf-8"
-                  ) as file:
-                      data = json.load(file)
+                  values = parse_json_stream(path)
 
-                  walk_json(data, path, wounds)
+                  if len(values) > 1:
+                      multi_object_files.append(
+                          (str(path), len(values))
+                      )
+
+                  parsed_object_count += len(values)
+
+                  for value in values:
+                      walk_json(value, path, wounds)
 
               except Exception as error:
                   parse_errors.append(
                       (str(path), str(error))
                   )
 
-          # Build wound ID index.
+          # --------------------------------------------------
+          # 2. Build wound ID index.
+          # --------------------------------------------------
+
           by_id = defaultdict(list)
 
           for wound in wounds:
-              if wound["id"]:
-                  by_id[wound["id"]].append(wound)
+              wound_id = wound["id"]
+
+              if isinstance(wound_id, str) and wound_id:
+                  by_id[wound_id].append(wound)
 
           duplicate_ids = {
               wound_id: entries
@@ -141,36 +261,104 @@ jobs:
               if len(entries) > 1
           }
 
-          invalid_ranges = []
-          missing_references = []
-          copy_from_cycles = []
+          # Use the last discovered definition provisionally.
+          # This does not guarantee CDDA load order.
 
-          # Validate wound field formats.
+          definitions = {
+              wound_id: entries[-1]["data"]
+              for wound_id, entries in by_id.items()
+          }
+
+          # --------------------------------------------------
+          # 3. Resolve copy-from inheritance.
+          # --------------------------------------------------
+
+          inheritance_errors = []
+          resolved_cache = {}
+
+          def resolve_wound(wound_id, chain=None):
+              if chain is None:
+                  chain = []
+
+              if wound_id in resolved_cache:
+                  return resolved_cache[wound_id]
+
+              if wound_id in chain:
+                  cycle = chain[chain.index(wound_id):]
+                  cycle.append(wound_id)
+
+                  raise ValueError(
+                      "Inheritance cycle: "
+                      + " -> ".join(cycle)
+                  )
+
+              if wound_id not in definitions:
+                  raise KeyError(
+                      f"Unknown wound ID: {wound_id}"
+                  )
+
+              data = dict(definitions[wound_id])
+              parent_id = data.get("copy-from")
+
+              if isinstance(parent_id, str) and parent_id:
+                  parent = resolve_wound(
+                      parent_id,
+                      chain + [wound_id]
+                  )
+
+                  merged = dict(parent)
+                  merged.update(data)
+                  data = merged
+
+              resolved_cache[wound_id] = data
+
+              return data
+
+          resolved_definitions = {}
+
+          for wound_id in definitions:
+              try:
+                  resolved_definitions[wound_id] = (
+                      resolve_wound(wound_id)
+                  )
+              except Exception as error:
+                  inheritance_errors.append(
+                      (wound_id, str(error))
+                  )
+
+          # --------------------------------------------------
+          # 4. Validate wound field formats.
+          # --------------------------------------------------
+
+          invalid_ranges = []
+
           def valid_range(value, field):
+              if isinstance(value, bool):
+                  return False
+
               if isinstance(value, dict):
                   return True
 
               if isinstance(value, (int, float)):
                   return True
 
-              if not isinstance(value, list):
-                  if field == "healing_time":
-                      return (
-                          isinstance(value, str)
-                          and bool(value.strip())
-                      )
+              if isinstance(value, str):
+                  return (
+                      field == "healing_time"
+                      and bool(value.strip())
+                  )
 
+              if not isinstance(value, list):
                   return False
 
               if len(value) != 2:
                   return False
 
-              numeric_range = all(
+              if all(
                   isinstance(item, (int, float))
+                  and not isinstance(item, bool)
                   for item in value
-              )
-
-              if numeric_range:
+              ):
                   return value[0] <= value[1]
 
               if field == "healing_time":
@@ -183,29 +371,57 @@ jobs:
               return False
 
           for wound in wounds:
-              data = wound["data"]
               wound_id = wound["id"]
               path = wound["path"]
+
+              if not isinstance(wound_id, str):
+                  invalid_ranges.append(
+                      (
+                          str(wound_id),
+                          path,
+                          "id",
+                          wound_id
+                      )
+                  )
+                  continue
+
+              effective = resolved_definitions.get(
+                  wound_id,
+                  wound["data"]
+              )
 
               for field in (
                   "pain",
                   "healing_time",
                   "damage_required"
               ):
-                  if field not in data:
+                  if field not in effective:
                       continue
 
-                  if not valid_range(data[field], field):
+                  if not valid_range(
+                      effective[field],
+                      field
+                  ):
                       invalid_ranges.append(
                           (
                               wound_id,
                               path,
                               field,
-                              data[field]
+                              effective[field]
                           )
                       )
 
-              # Check copy-from references.
+          # --------------------------------------------------
+          # 5. Check references.
+          # --------------------------------------------------
+
+          missing_references = []
+
+          for wound in wounds:
+              wound_id = wound["id"]
+              data = wound["data"]
+              path = wound["path"]
+
               copy_from = data.get("copy-from")
 
               if (
@@ -222,7 +438,6 @@ jobs:
                       )
                   )
 
-              # Check wound progression references.
               progression = data.get(
                   "wound_progression",
                   []
@@ -249,7 +464,6 @@ jobs:
                               )
                           )
 
-              # Check progress timer references.
               progress_timer = data.get(
                   "progress_timer"
               )
@@ -271,132 +485,229 @@ jobs:
                           )
                       )
 
-          # Detect copy-from inheritance cycles.
-          graph = {}
+          # --------------------------------------------------
+          # 6. Extract C++ function definitions.
+          # --------------------------------------------------
 
-          for wound in wounds:
-              wound_id = wound["id"]
+          source_targets = [
+              "wound::get_pain",
+              "wound::healing_percentage",
+              "bodypart::add_or_worsen_wound",
+              "Character::apply_wound",
+              "Character::apply_random_wound"
+          ]
 
-              if not wound_id:
-                  continue
-
-              parent = wound["data"].get("copy-from")
-
-              if isinstance(parent, str) and parent:
-                  graph[wound_id] = parent
-
-          visited = set()
-
-          for start in graph:
-              if start in visited:
-                  continue
-
-              current = start
-              chain = []
-              positions = {}
-
-              while current in graph:
-                  if current in positions:
-                      cycle = chain[positions[current]:]
-                      cycle.append(current)
-
-                      copy_from_cycles.append(
-                          " -> ".join(cycle)
-                      )
-
-                      break
-
-                  if current in visited:
-                      break
-
-                  positions[current] = len(chain)
-                  chain.append(current)
-                  current = graph[current]
-
-              visited.update(chain)
-
-          # Extract relevant upstream source functions.
-          source_targets = {
-              "wound.cpp": [
-                  "wound::get_pain",
-                  "wound::healing_percentage"
-              ],
-              "bodypart.cpp": [
-                  "bodypart::add_or_worsen_wound"
-              ],
-              "character.cpp": [
-                  "Character::apply_wound",
-                  "Character::apply_random_wound"
-              ]
+          source_extensions = {
+              ".cpp",
+              ".h",
+              ".hpp",
+              ".cc",
+              ".cxx"
           }
 
-          source_results = []
-
-          for filename, function_names in source_targets.items():
-              path = SOURCE / filename
-
-              if not path.exists():
-                  source_results.append(
-                      (
-                          filename,
-                          "Source file not found."
-                      )
-                  )
-                  continue
-
-              content = path.read_text(
-                  encoding="utf-8",
-                  errors="replace"
+          source_files = [
+              path
+              for path in SOURCE.rglob("*")
+              if (
+                  path.is_file()
+                  and path.suffix in source_extensions
               )
+          ]
 
-              for function_name in function_names:
-                  match = re.search(
-                      re.escape(function_name),
-                      content
+          def find_matching_brace(content, opening):
+              depth = 0
+              index = opening
+              in_string = None
+              escaped = False
+              line_comment = False
+              block_comment = False
+
+              while index < len(content):
+                  char = content[index]
+                  next_char = (
+                      content[index + 1]
+                      if index + 1 < len(content)
+                      else ""
                   )
 
-                  if not match:
-                      source_results.append(
-                          (
-                              function_name,
-                              "Not found in expected source file."
-                          )
-                      )
+                  if line_comment:
+                      if char == "\n":
+                          line_comment = False
+
+                      index += 1
                       continue
 
-                  start = max(
-                      0,
-                      match.start() - 500
+                  if block_comment:
+                      if char == "*" and next_char == "/":
+                          block_comment = False
+                          index += 2
+                          continue
+
+                      index += 1
+                      continue
+
+                  if in_string:
+                      if escaped:
+                          escaped = False
+                      elif char == "\\":
+                          escaped = True
+                      elif char == in_string:
+                          in_string = None
+
+                      index += 1
+                      continue
+
+                  if char == "/" and next_char == "/":
+                      line_comment = True
+                      index += 2
+                      continue
+
+                  if char == "/" and next_char == "*":
+                      block_comment = True
+                      index += 2
+                      continue
+
+                  if char in ('"', "'"):
+                      in_string = char
+                      index += 1
+                      continue
+
+                  if char == "{":
+                      depth += 1
+
+                  elif char == "}":
+                      depth -= 1
+
+                      if depth == 0:
+                          return index
+
+                  index += 1
+
+              return None
+
+          def extract_function(content, function_name):
+              pattern = re.compile(
+                  r"(?<![A-Za-z0-9_:])"
+                  + re.escape(function_name)
+                  + r"\s*\("
+              )
+
+              for match in pattern.finditer(content):
+                  opening_paren = content.find(
+                      "(",
+                      match.start()
                   )
 
-                  end = min(
-                      len(content),
-                      match.start() + 1800
+                  depth = 0
+                  closing_paren = None
+
+                  for index in range(
+                      opening_paren,
+                      len(content)
+                  ):
+                      if content[index] == "(":
+                          depth += 1
+
+                      elif content[index] == ")":
+                          depth -= 1
+
+                          if depth == 0:
+                              closing_paren = index
+                              break
+
+                  if closing_paren is None:
+                      continue
+
+                  index = closing_paren + 1
+
+                  while index < len(content):
+                      if content[index] == "{":
+                          closing_brace = find_matching_brace(
+                              content,
+                              index
+                          )
+
+                          if closing_brace is None:
+                              break
+
+                          return content[
+                              match.start():closing_brace + 1
+                          ]
+
+                      if content[index] == ";":
+                          break
+
+                      index += 1
+
+              return None
+
+          source_results = {}
+
+          for function_name in source_targets:
+              found = []
+
+              for path in source_files:
+                  content = path.read_text(
+                      encoding="utf-8",
+                      errors="replace"
                   )
 
-                  source_results.append(
-                      (
-                          function_name,
-                          content[start:end]
+                  extracted = extract_function(
+                      content,
+                      function_name
+                  )
+
+                  if extracted:
+                      found.append(
+                          (
+                              str(path),
+                              extracted
+                          )
                       )
-                  )
 
-          # Generate Markdown report.
+              source_results[function_name] = found
+
+          # --------------------------------------------------
+          # 7. Generate Markdown report.
+          # --------------------------------------------------
+
           lines = [
               "# Wound Integrity Audit",
               "",
               "## Audit summary",
               "",
               f"- JSON files scanned: {len(json_files)}",
-              f"- JSON parsing errors: {len(parse_errors)}",
+              f"- Parsed JSON values: {parsed_object_count}",
+              f"- Multi-object JSON files: {len(multi_object_files)}",
+              f"- JSON parsing failures: {len(parse_errors)}",
               f"- Wound definitions found: {len(wounds)}",
               f"- Unique wound IDs: {len(by_id)}",
               f"- Duplicate wound IDs: {len(duplicate_ids)}",
-              f"- Invalid field ranges: {len(invalid_ranges)}",
+              f"- Invalid field values: {len(invalid_ranges)}",
               f"- Missing references: {len(missing_references)}",
-              f"- Copy-from cycles: {len(copy_from_cycles)}",
+              f"- Inheritance errors: {len(inheritance_errors)}",
               "",
-              "## JSON parsing errors",
+              "## Multi-object JSON files",
+              "",
+              "These files contain multiple successfully parsed "
+              "top-level JSON values. They are not automatically "
+              "considered malformed.",
+              ""
+          ]
+
+          if multi_object_files:
+              for path, count in multi_object_files:
+                  lines.append(
+                      f"- `{path}`: {count} top-level values"
+                  )
+          else:
+              lines.append(
+                  "No multi-object JSON files detected."
+              )
+
+          lines += [
+              "",
+              "## JSON parsing failures",
               ""
           ]
 
@@ -407,7 +718,7 @@ jobs:
                   )
           else:
               lines.append(
-                  "No JSON parsing errors found."
+                  "No parsing failures detected."
               )
 
           lines += [
@@ -439,7 +750,7 @@ jobs:
 
           lines += [
               "",
-              "## Invalid field ranges",
+              "## Invalid field values",
               ""
           ]
 
@@ -447,11 +758,12 @@ jobs:
               for wound_id, path, field, value in invalid_ranges:
                   lines.append(
                       f"- `{wound_id}` in `{path}`: "
-                      f"`{field}` = `{value}`"
+                      f"`{field}` = "
+                      f"`{json.dumps(value, ensure_ascii=False)}`"
                   )
           else:
               lines.append(
-                  "No invalid ranges detected."
+                  "No invalid field formats detected."
               )
 
           lines += [
@@ -473,18 +785,23 @@ jobs:
 
           lines += [
               "",
-              "## Copy-from inheritance cycles",
+              "## Inheritance resolution",
+              "",
+              "Inheritance is resolved provisionally using the "
+              "last discovered definition for duplicate IDs. "
+              "This does not reproduce the complete CDDA mod "
+              "loading and override order.",
               ""
           ]
 
-          if copy_from_cycles:
-              for cycle in copy_from_cycles:
+          if inheritance_errors:
+              for wound_id, error in inheritance_errors:
                   lines.append(
-                      f"- `{cycle}`"
+                      f"- `{wound_id}`: {error}"
                   )
           else:
               lines.append(
-                  "No inheritance cycles detected."
+                  "No inheritance errors detected."
               )
 
           lines += [
@@ -496,36 +813,57 @@ jobs:
               ""
           ]
 
-          for function_name, content in source_results:
+          for function_name, results in source_results.items():
               lines += [
                   f"### `{function_name}`",
-                  "",
-                  "```cpp",
-                  content,
-                  "```",
                   ""
               ]
 
+              if not results:
+                  lines += [
+                      "Function definition not found.",
+                      ""
+                  ]
+                  continue
+
+              for path, content in results:
+                  lines += [
+                      f"Source: `{path}`",
+                      "",
+                      "```cpp",
+                      content,
+                      "```",
+                      ""
+                  ]
+
           lines += [
-              "",
               "## Important limitations",
               "",
-              "- Duplicate IDs may be intentional overrides.",
-              "- Reference checks are limited to the fields "
-              "explicitly inspected by this audit.",
-              "- This audit does not prove that a wound instance "
-              "is valid at runtime.",
+              "- Multi-object JSON parsing does not implement "
+              "every extension accepted by CDDA's JSON loader.",
+              "- Duplicate wound IDs may be intentional overrides.",
+              "- Inheritance resolution uses a provisional "
+              "definition order and does not reproduce CDDA's "
+              "full mod loading rules.",
+              "- Field checks are structural checks, not a "
+              "complete validation against CDDA's C++ schema.",
+              "- Source extraction locates function definitions "
+              "but does not prove that a runtime wound instance "
+              "is valid.",
               "- A clean report does not establish the root cause "
               "of the `wound::get_pain()` crash.",
               "- Runtime testing is still required."
           ]
 
           REPORT.write_text(
-              "\n".join(lines),
+              "\n".join(lines) + "\n",
               encoding="utf-8"
           )
 
-          # Generate TSV wound inventory.
+          # --------------------------------------------------
+          # 8. Generate TSV wound inventory.
+          # --------------------------------------------------
+
           with TSV.open(
               "w",
               encoding="utf-8"
@@ -537,14 +875,20 @@ jobs:
 
               for wound in wounds:
                   data = wound["data"]
+                  wound_id = wound["id"]
+
+                  effective = resolved_definitions.get(
+                      wound_id,
+                      data
+                  )
 
                   values = [
-                      wound["id"] or "",
+                      wound_id or "",
                       wound["path"],
                       data.get("copy-from", ""),
-                      data.get("pain", ""),
-                      data.get("healing_time", ""),
-                      data.get("damage_required", "")
+                      effective.get("pain", ""),
+                      effective.get("healing_time", ""),
+                      effective.get("damage_required", "")
                   ]
 
                   file.write(
