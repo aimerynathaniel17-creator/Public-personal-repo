@@ -1,3 +1,4 @@
+
 name: Wound Integrity Audit
 
 on:
@@ -15,18 +16,26 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+
+          mkdir -p release
+
           gh release download Personal \
-            --repo "${{ github.repository }}" \
+            --repo "${GITHUB_REPOSITORY}" \
             --pattern "com.cleverraven.cataclysmdda.experimental.zip" \
             --dir release
 
       - name: Verify release archive
         run: |
+          set -euo pipefail
+
           echo "227605d222bda7fb48bcb113f3ddc734b355fc585bbeb839aeef67f17a1150a2  release/com.cleverraven.cataclysmdda.experimental.zip" \
             | sha256sum --check
 
       - name: Extract CDDA release
         run: |
+          set -euo pipefail
+
           mkdir -p extracted
 
           unzip -q \
@@ -35,22 +44,25 @@ jobs:
 
       - name: Checkout matching upstream source
         run: |
+          set -euo pipefail
+
           git clone \
             --filter=blob:none \
             --no-checkout \
             https://github.com/CleverRaven/Cataclysm-DDA.git \
             upstream
 
-          cd upstream
-
-          git checkout c23c7de2ad704234cb6b230686e46135b349bdce
+          git -C upstream checkout \
+            c23c7de2ad704234cb6b230686e46135b349bdce
 
       - name: Run wound integrity audit
         run: |
+          set -euo pipefail
+
           python3 <<'PY'
           import json
-          import os
           import re
+
           from collections import defaultdict
           from pathlib import Path
 
@@ -93,8 +105,11 @@ jobs:
                   for child in value:
                       walk_json(child, path, results)
 
+          # Scan all JSON files in the extracted release.
           for path in ROOT.rglob("*.json"):
-              if should_skip(path.relative_to(ROOT)):
+              relative_path = path.relative_to(ROOT)
+
+              if should_skip(relative_path):
                   continue
 
               json_files.append(path)
@@ -113,6 +128,7 @@ jobs:
                       (str(path), str(error))
                   )
 
+          # Build wound ID index.
           by_id = defaultdict(list)
 
           for wound in wounds:
@@ -129,22 +145,40 @@ jobs:
           missing_references = []
           copy_from_cycles = []
 
-          def valid_range(value):
+          # Validate wound field formats.
+          def valid_range(value, field):
+              if isinstance(value, dict):
+                  return True
+
               if isinstance(value, (int, float)):
                   return True
 
-              if isinstance(value, list):
-                  return (
-                      len(value) == 2
-                      and all(
-                          isinstance(item, (int, float))
-                          for item in value
+              if not isinstance(value, list):
+                  if field == "healing_time":
+                      return (
+                          isinstance(value, str)
+                          and bool(value.strip())
                       )
-                      and value[0] <= value[1]
-                  )
 
-              if isinstance(value, dict):
-                  return True
+                  return False
+
+              if len(value) != 2:
+                  return False
+
+              numeric_range = all(
+                  isinstance(item, (int, float))
+                  for item in value
+              )
+
+              if numeric_range:
+                  return value[0] <= value[1]
+
+              if field == "healing_time":
+                  return all(
+                      isinstance(item, str)
+                      and bool(item.strip())
+                      for item in value
+                  )
 
               return False
 
@@ -161,7 +195,7 @@ jobs:
                   if field not in data:
                       continue
 
-                  if not valid_range(data[field]):
+                  if not valid_range(data[field], field):
                       invalid_ranges.append(
                           (
                               wound_id,
@@ -171,19 +205,24 @@ jobs:
                           )
                       )
 
+              # Check copy-from references.
               copy_from = data.get("copy-from")
 
-              if copy_from:
-                  if copy_from not in by_id:
-                      missing_references.append(
-                          (
-                              wound_id,
-                              path,
-                              "copy-from",
-                              copy_from
-                          )
+              if (
+                  isinstance(copy_from, str)
+                  and copy_from
+                  and copy_from not in by_id
+              ):
+                  missing_references.append(
+                      (
+                          wound_id,
+                          path,
+                          "copy-from",
+                          copy_from
                       )
+                  )
 
+              # Check wound progression references.
               progression = data.get(
                   "wound_progression",
                   []
@@ -196,7 +235,11 @@ jobs:
 
                       target = entry.get("id")
 
-                      if target and target not in by_id:
+                      if (
+                          isinstance(target, str)
+                          and target
+                          and target not in by_id
+                      ):
                           missing_references.append(
                               (
                                   wound_id,
@@ -206,6 +249,7 @@ jobs:
                               )
                           )
 
+              # Check progress timer references.
               progress_timer = data.get(
                   "progress_timer"
               )
@@ -213,7 +257,11 @@ jobs:
               if isinstance(progress_timer, dict):
                   target = progress_timer.get("id")
 
-                  if target and target not in by_id:
+                  if (
+                      isinstance(target, str)
+                      and target
+                      and target not in by_id
+                  ):
                       missing_references.append(
                           (
                               wound_id,
@@ -234,12 +282,15 @@ jobs:
 
               parent = wound["data"].get("copy-from")
 
-              if parent:
+              if isinstance(parent, str) and parent:
                   graph[wound_id] = parent
 
           visited = set()
 
           for start in graph:
+              if start in visited:
+                  continue
+
               current = start
               chain = []
               positions = {}
@@ -285,6 +336,12 @@ jobs:
               path = SOURCE / filename
 
               if not path.exists():
+                  source_results.append(
+                      (
+                          filename,
+                          "Source file not found."
+                      )
+                  )
                   continue
 
               content = path.read_text(
@@ -345,16 +402,21 @@ jobs:
 
           if parse_errors:
               for path, error in parse_errors:
-                  lines.append(f"- `{path}`: {error}")
+                  lines.append(
+                      f"- `{path}`: {error}"
+                  )
           else:
-              lines.append("No JSON parsing errors found.")
+              lines.append(
+                  "No JSON parsing errors found."
+              )
 
           lines += [
               "",
               "## Duplicate wound IDs",
               "",
-              "Duplicates are review findings, not automatic errors. "
-              "Some mods intentionally override existing definitions.",
+              "Duplicates are review findings, not automatic "
+              "errors. Some mods intentionally override "
+              "existing definitions.",
               ""
           ]
 
@@ -362,14 +424,18 @@ jobs:
               for wound_id, entries in sorted(
                   duplicate_ids.items()
               ):
-                  lines.append(f"### `{wound_id}`")
+                  lines.append(
+                      f"### `{wound_id}`"
+                  )
 
                   for entry in entries:
                       lines.append(
                           f"- `{entry['path']}`"
                       )
           else:
-              lines.append("No duplicate wound IDs found.")
+              lines.append(
+                  "No duplicate wound IDs found."
+              )
 
           lines += [
               "",
@@ -384,7 +450,9 @@ jobs:
                       f"`{field}` = `{value}`"
                   )
           else:
-              lines.append("No invalid ranges detected.")
+              lines.append(
+                  "No invalid ranges detected."
+              )
 
           lines += [
               "",
@@ -399,7 +467,9 @@ jobs:
                       f"`{field}` references `{target}`"
                   )
           else:
-              lines.append("No missing references detected.")
+              lines.append(
+                  "No missing references detected."
+              )
 
           lines += [
               "",
@@ -409,9 +479,13 @@ jobs:
 
           if copy_from_cycles:
               for cycle in copy_from_cycles:
-                  lines.append(f"- `{cycle}`")
+                  lines.append(
+                      f"- `{cycle}`"
+                  )
           else:
-              lines.append("No inheritance cycles detected.")
+              lines.append(
+                  "No inheritance cycles detected."
+              )
 
           lines += [
               "",
@@ -475,17 +549,29 @@ jobs:
 
                   file.write(
                       "\t".join(
-                          str(value).replace("\t", " ")
+                          json.dumps(
+                              value,
+                              ensure_ascii=False
+                          ).replace("\t", " ").replace("\n", " ")
                           for value in values
                       ) + "\n"
                   )
 
-          print(REPORT.read_text(encoding="utf-8"))
-          print(f"\nWound inventory saved to {TSV}")
+          print(
+              REPORT.read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          print(
+              f"\nWound inventory saved to {TSV}"
+          )
           PY
 
       - name: Preserve audit results
         run: |
+          set -euo pipefail
+
           mkdir -p audit-output
 
           cp WOUND_INTEGRITY_REPORT.md audit-output/
@@ -495,20 +581,33 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email \
+          set -euo pipefail
+
+          mkdir -p audit-publish
+
+          cp audit-output/WOUND_INTEGRITY_REPORT.md \
+            audit-publish/
+
+          cp audit-output/wound_definitions.tsv \
+            audit-publish/
+
+          cd audit-publish
+
+          git init \
+            --initial-branch=wound-integrity-audit
+
+          git config user.name \
+            "github-actions[bot]"
+
+          git config user.email \
             "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git checkout --orphan wound-integrity-audit
+          git add \
+            WOUND_INTEGRITY_REPORT.md \
+            wound_definitions.tsv
 
-          git rm -rf . || true
-
-          cp audit-output/* .
-
-          git add WOUND_INTEGRITY_REPORT.md
-          git add wound_definitions.tsv
-
-          git commit -m "Add CDDA wound integrity audit report"
+          git commit \
+            -m "Add CDDA wound integrity audit report"
 
           git push --force \
             "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
